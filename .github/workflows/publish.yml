@@ -1,0 +1,122 @@
+name: Publish signed Didaske Flatpak repository
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Immutable release tag in tometchy/Didaske
+        required: true
+      archive_sha256:
+        description: SHA256 of the repository archive
+        required: true
+      source_sha:
+        description: Didaske source commit in the signed version
+        required: true
+      version:
+        description: Didaske version in the signed version
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: flatpak-pages-${{ github.event_name == 'workflow_dispatch' && 'publish' || github.ref }}
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests
+  prepare:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TAG: ${{ inputs.release_tag }}
+      DIGEST: ${{ inputs.archive_sha256 }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      VERSION: ${{ inputs.version }}
+      BASE: https://tometchy.github.io/Didaske-Flatpak
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch and verify the source archive
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^flatpak-alpha-[0-9]+-[0-9]+$ ]]
+          [[ "$DIGEST" =~ ^[a-f0-9]{64}$ && "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ && "$VERSION" =~ ^0\.1\.[0-9]+$ ]]
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --proto '=https' --proto-redir '=https' "https://github.com/tometchy/Didaske/releases/download/$TAG/flatpak-repo.tar.gz" -o flatpak-repo.tar.gz
+          echo "$DIGEST  flatpak-repo.tar.gz" | sha256sum --check
+          python3 scripts/unpack-release.py flatpak-repo.tar.gz site
+          curl --fail --silent --show-error --retry 5 https://didaske.com/flatpak/public.gpg -o trusted.gpg
+          cmp trusted.gpg site/public.gpg
+          gpgv --keyring "$PWD/trusted.gpg" site/version.txt.asc site/version.txt
+          printf '%s %s\n' "$VERSION" "$SOURCE_SHA" | cmp - site/version.txt
+          grep -Fx "Url=$BASE/repo/" site/didaske.flatpakrepo
+          key=$(base64 -w0 trusted.gpg)
+          grep -Fx "GPGKey=$key" site/didaske.flatpakrepo >/dev/null
+      - name: Refuse publication older than the current signed version
+        run: |
+          set -euo pipefail
+          status=$(curl --silent --show-error --retry 5 -H 'Cache-Control: no-cache' -w '%{http_code}' -o current.txt "$BASE/version.txt")
+          case "$status" in
+            200)
+              curl --fail --silent --show-error --retry 5 "$BASE/version.txt.asc" -o current.txt.asc
+              gpgv --keyring "$PWD/trusted.gpg" current.txt.asc current.txt
+              read -r old_version old_sha < current.txt
+              [[ "$old_version" =~ ^0\.1\.[0-9]+$ && "$old_sha" =~ ^[a-f0-9]{40}$ ]]
+              (( 10#${old_version##*.} <= 10#${VERSION##*.} ))
+              [[ "$old_version" != "$VERSION" || "$old_sha" == "$SOURCE_SHA" ]]
+              ;;
+            404)
+              [[ "$(curl --silent --show-error --retry 5 -o /dev/null -w '%{http_code}' "$BASE/repo/config")" == 404 ]]
+              ;;
+            *) echo "Unexpected status $status"; exit 1 ;;
+          esac
+      - name: Verify repository objects, summary and both signed refs
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ostree
+          ostree --repo=site/repo fsck
+          ostree --repo=verified init --mode=archive
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory site > http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for i in {1..20}; do curl -fsS http://127.0.0.1:8765/repo/summary -o /dev/null && break; sleep 1; done
+          ostree --repo=verified remote add --gpg-import="$PWD/trusted.gpg" --set=gpg-verify-summary=true signed http://127.0.0.1:8765/repo/
+          for arch in aarch64 x86_64; do
+            ref="app/com.didaske.Didaske.Dev/$arch/alpha"
+            ostree --repo=verified pull --mirror --depth=0 signed "$ref"
+            [[ "$(ostree --repo=verified rev-parse "$ref")" == "$(cat "site/$arch.commit")" ]]
+          done
+          ostree --repo=verified fsck
+          # Never publish local lock, state or transaction data.
+          rm -rf site/repo/tmp site/repo/state site/repo/transaction
+          rm -f site/repo/.lock site/repo/lock
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+  deploy:
+    needs: prepare
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: deployment
+      - name: Require the expected independent Pages origin
+        env:
+          URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          [[ "${URL%/}" == 'https://tometchy.github.io/Didaske-Flatpak' ]]
